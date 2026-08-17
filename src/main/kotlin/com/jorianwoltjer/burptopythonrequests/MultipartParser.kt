@@ -3,6 +3,8 @@ package com.jorianwoltjer.burptopythonrequests
 import burp.api.montoya.http.message.params.HttpParameterType
 import burp.api.montoya.http.message.params.ParsedHttpParameter
 import burp.api.montoya.http.message.requests.HttpRequest
+import io.ktor.http.ContentDisposition
+import java.nio.charset.Charset
 
 class MultipartParser {
     data class Field(val name: String, val value: String)
@@ -37,61 +39,141 @@ class MultipartParser {
             return Result(fields, files)
         }
 
-        private fun toFile(param: ParsedHttpParameter, fileNames: Map<String, String>, requestBytes: ByteArray): File {
+        private fun toFile(param: ParsedHttpParameter, fileNames: Map<String, String?>, requestBytes: ByteArray): File {
             val nameStart = param.nameOffsets().startIndexInclusive()
             val valueStart = param.valueOffsets().startIndexInclusive()
             val valueEnd = param.valueOffsets().endIndexExclusive()
+            val headers = parseHeaders(partHeaderSection(requestBytes, nameStart, valueStart))
             return File(
                 name = param.name(),
-                filename = fileNames[param.name()] ?: getPartFilename(requestBytes, nameStart, valueStart) ?: "file",
+                filename = filenameFromHeaders(headers) ?: fileNames[param.name()] ?: "file",
                 content = requestBytes.copyOfRange(valueStart, valueEnd),
-                contentType = getPartContentType(requestBytes, nameStart, valueStart),
+                contentType = contentTypeFromHeaders(headers),
             )
         }
 
         private fun partHeaderSection(requestBytes: ByteArray, nameStart: Int, valueStart: Int): String {
-            val searchStart = maxOf(0, minOf(nameStart, valueStart))
-            return String(requestBytes, searchStart, valueStart - searchStart, Charsets.ISO_8859_1)
+            var headerStart = 0
+            var i = minOf(nameStart, valueStart)
+            while (i > 0) {
+                i--
+                if (requestBytes[i] != '\n'.code.toByte()) {
+                    continue
+                }
+                val lineStart = i + 1
+                if (!startsWithDashDash(requestBytes, lineStart)) {
+                    continue
+                }
+                var lineEnd = lineStart
+                while (lineEnd < valueStart && requestBytes[lineEnd] != '\n'.code.toByte()) {
+                    lineEnd++
+                }
+                headerStart = lineEnd + 1
+                break
+            }
+            val end = valueStart.coerceIn(headerStart, requestBytes.size)
+            return String(requestBytes, headerStart, end - headerStart, Charsets.ISO_8859_1)
         }
 
-        private fun getPartContentType(requestBytes: ByteArray, nameStart: Int, valueStart: Int): String? {
-            return Regex("Content-Type:\\s*([^\\r\\n;]+)", RegexOption.IGNORE_CASE)
-                .find(partHeaderSection(requestBytes, nameStart, valueStart))
-                ?.groupValues
-                ?.get(1)
+        private fun startsWithDashDash(bytes: ByteArray, index: Int): Boolean {
+            return index + 1 < bytes.size &&
+                bytes[index] == '-'.code.toByte() &&
+                bytes[index + 1] == '-'.code.toByte()
+        }
+
+        private fun parseHeaders(section: String): Map<String, String> {
+            val headers = linkedMapOf<String, String>()
+            for (rawLine in section.splitToSequence("\n")) {
+                val line = rawLine.trimEnd('\r')
+                if (line.isBlank()) {
+                    continue
+                }
+                val colon = line.indexOf(':')
+                if (colon <= 0) {
+                    continue
+                }
+                headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+            }
+            return headers
+        }
+
+        private fun parseDisposition(headers: Map<String, String>): ContentDisposition? {
+            val value = headers["content-disposition"] ?: return null
+            return try {
+                ContentDisposition.parse(value)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun filenameFromHeaders(headers: Map<String, String>): String? {
+            val disposition = parseDisposition(headers) ?: return null
+            val encoded = disposition.parameter(ContentDisposition.Parameters.FileNameAsterisk)
+                ?: disposition.parameter("filename*")
+            if (!encoded.isNullOrBlank()) {
+                return decodeRfc5987(encoded.trim().trim('"')) ?: encoded.trim().trim('"')
+            }
+            val filename = disposition.parameter(ContentDisposition.Parameters.FileName)
+                ?: disposition.parameter("filename")
+            return filename?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+        private fun contentTypeFromHeaders(headers: Map<String, String>): String? {
+            return headers["content-type"]
+                ?.substringBefore(';')
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
         }
 
-        private fun getPartFilename(requestBytes: ByteArray, nameStart: Int, valueStart: Int): String? {
-            val headerSection = partHeaderSection(requestBytes, nameStart, valueStart)
-            return Regex("filename\\*=[^;\\r\\n]+''([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
-                .findAll(headerSection)
-                .lastOrNull()
-                ?.groupValues
-                ?.get(1)
-                ?.trim()
-                ?: Regex("filename=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
-                    .findAll(headerSection)
-                    .lastOrNull()
-                    ?.groupValues
-                    ?.get(1)
-                    ?.trim()
-                ?: Regex("filename=([^\\r\\n;]+)", RegexOption.IGNORE_CASE)
-                    .findAll(headerSection)
-                    .lastOrNull()
-                    ?.groupValues
-                    ?.get(1)
-                    ?.trim()
-                    ?.trim('"')
+        private fun decodeRfc5987(value: String): String? {
+            val firstQuote = value.indexOf('\'')
+            val secondQuote = value.indexOf('\'', firstQuote + 1)
+            if (firstQuote <= 0 || secondQuote < 0) {
+                return null
+            }
+            val charset = try {
+                Charset.forName(value.substring(0, firstQuote).trim())
+            } catch (_: Exception) {
+                Charsets.UTF_8
+            }
+            return percentDecode(value.substring(secondQuote + 1), charset)
         }
 
-        private fun isFilePart(param: ParsedHttpParameter, fileNames: Map<String, String>, requestBytes: ByteArray): Boolean {
+        private fun percentDecode(encoded: String, charset: Charset): String {
+            val out = java.io.ByteArrayOutputStream(encoded.length)
+            var i = 0
+            while (i < encoded.length) {
+                val ch = encoded[i]
+                if (ch == '%' && i + 2 < encoded.length) {
+                    val decoded = encoded.substring(i + 1, i + 3).toIntOrNull(16)
+                    if (decoded != null) {
+                        out.write(decoded)
+                        i += 3
+                        continue
+                    }
+                }
+                out.write(ch.code)
+                i++
+            }
+            return String(out.toByteArray(), charset)
+        }
+
+        private fun isFilePart(
+            param: ParsedHttpParameter,
+            fileNames: Map<String, String?>,
+            requestBytes: ByteArray,
+        ): Boolean {
             if (fileNames.containsKey(param.name())) {
                 return true
             }
-            val valueStart = param.valueOffsets().startIndexInclusive()
-            return getPartFilename(requestBytes, param.nameOffsets().startIndexInclusive(), valueStart) != null
+            val headers = parseHeaders(
+                partHeaderSection(
+                    requestBytes,
+                    param.nameOffsets().startIndexInclusive(),
+                    param.valueOffsets().startIndexInclusive(),
+                )
+            )
+            return filenameFromHeaders(headers) != null
         }
     }
 }

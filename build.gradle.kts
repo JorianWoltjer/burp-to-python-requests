@@ -13,7 +13,11 @@ repositories {
 
 dependencies {
   compileOnly("net.portswigger.burp.extensions:montoya-api:2025.5")
+  testImplementation("net.portswigger.burp.extensions:montoya-api:2025.5")
   implementation("com.fasterxml.jackson.core:jackson-databind:2.19.0")
+  implementation("io.ktor:ktor-http-jvm:3.2.3")
+  testImplementation(kotlin("test"))
+  testImplementation("io.mockk:mockk:1.14.5")
 }
 
 tasks.test {

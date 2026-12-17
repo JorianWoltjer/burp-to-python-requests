@@ -55,7 +55,8 @@ fun requestResponse(
     parsedBodyParams: List<ParsedHttpParameter>? = null,
     body: String = "",
     bodyBytes: ByteArray = body.toByteArray(),
-    rawBytes: ByteArray = bodyBytes,
+    rawBytes: ByteArray = ("$method /${url.substringAfter("://").substringAfter('/', "")} HTTP/1.1\r\n" +
+        headers.joinToString("") { "${it.first}: ${it.second}\r\n" } + "\r\n").toByteArray() + bodyBytes,
     responseMimeType: MimeType? = null,
 ): HttpRequestResponse {
     val request = mockk<HttpRequest>()
@@ -64,6 +65,7 @@ fun requestResponse(
     every { request.url() } returns url
     every { request.contentType() } returns contentType
     every { request.bodyToString() } returns body
+    every { request.bodyOffset() } returns rawBytes.size - bodyBytes.size
     every { request.headers() } returns headers.map { header(it.first, it.second) }
     every { request.parameters(HttpParameterType.URL) } returns urlParams.map { param(it.first, it.second) }
     every { request.parameters(HttpParameterType.BODY) } returns
@@ -89,6 +91,27 @@ fun requestResponse(
         every { requestResponse.response() } returns response
     }
     return requestResponse
+}
+
+fun selectionRange(start: Int, end: Int): Range {
+    val range = mockk<Range>()
+    every { range.startIndexInclusive() } returns start
+    every { range.endIndexExclusive() } returns end
+    return range
+}
+
+fun selectionOf(request: HttpRequestResponse, text: String, occurrence: Int = 0): Range =
+    selectionOf(request, text.toByteArray(), occurrence)
+
+fun selectionOf(request: HttpRequestResponse, bytes: ByteArray, occurrence: Int = 0): Range {
+    val raw = request.request().toByteArray().bytes.toString(Charsets.ISO_8859_1)
+    val text = bytes.toString(Charsets.ISO_8859_1)
+    var start = -1
+    repeat(occurrence + 1) {
+        start = raw.indexOf(text, start + 1)
+        require(start >= 0) { "Selection not found in the raw request" }
+    }
+    return selectionRange(start, start + bytes.size)
 }
 
 fun indented(functionName: String, code: String): String {
